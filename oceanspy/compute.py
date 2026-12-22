@@ -2917,6 +2917,174 @@ def heat_budget(od):
     # Compute useful variables
     dzMat = drF * HFacC
     CellVol = rA * dzMat
+    surface = od._ds["Z"] == od._ds["Z"].max()            # (Z,) bool, True at the surface level
+
+    # Initialize dataset
+    ds = _xr.Dataset({})
+    units = "degC/s"
+
+    # Total tendency
+    z_star_scale = 1 + Eta / Depth
+    tomerge = (Temp * z_star_scale).where(HFacC != 0, 0).rename("Tscaled")
+    od = od.merge_into_oceandataset(tomerge)
+    ds["tendH"] = gradient(od, "Tscaled", "time")["dTscaled_dtime"]
+    ds["tendH"].attrs["units"] = units
+    ds["tendH"].attrs["long_name"] = "Heat total tendency"
+    ds["tendH"].attrs["OceanSpy_parameters"] = str(params2use)
+
+    # Horizontal convergence
+    ds["adv_hConvH"] = -(
+        grid.diff(ADVx_TH.where(HFacW != 0, 0), "X", boundary="fill", fill_value=_np.nan)
+        + grid.diff(ADVy_TH.where(HFacS != 0, 0), "Y", boundary="fill", fill_value=_np.nan)
+    )
+    ds["adv_hConvH"] = ds["adv_hConvH"] / CellVol
+    ds["adv_hConvH"].attrs["units"] = units
+    long_name = "Heat horizontal advective convergence"
+    ds["adv_hConvH"].attrs["long_name"] = long_name
+    ds["adv_hConvH"].attrs["OceanSpy_parameters"] = str(params2use)
+
+    # Vertical convergence
+    for i, (var_in, name_out, long_name) in enumerate(
+        zip(
+            [ADVr_TH, DFrI_TH, KPPg_TH],
+            ["adv_vConvH", "dif_vConvH", "kpp_vConvH"],
+            ["advective", "diffusive", "kpp"],
+        )
+    ):
+        ds[name_out] = grid.diff(var_in, "Z", boundary="fill", fill_value=0)
+        ds[name_out] = ds[name_out].where(HFacC != 0, 0) / CellVol
+        ds[name_out].attrs["units"] = units
+        ds[name_out].attrs["long_name"] = "Heat vertical {} convergence" "".format(
+            long_name
+        )
+        ds[name_out].attrs["OceanSpy_parameters"] = str(params2use)
+
+    # Surface flux
+    # TODO: Add shortwave flux
+
+    ds["forcH"] = (
+        TFLUX * surface                          # lazy broadcast -> (Z, Y, X)
+        / (rho0 * c_p * dzMat)
+    )
+    ds["forcH"].attrs["units"] = units
+    ds["forcH"].attrs["long_name"] = "Heat surface forcing"
+    ds["forcH"].attrs["OceanSpy_parameters"] = str(params2use)
+
+    return _ospy.OceanDataset(ds).dataset
+
+
+def heat_budget_piecuch(od):
+    """
+    Compute terms to close heat budget as explained by [Pie17]_.
+
+    .. math::
+        \\text{tendH = adv_hConvH + adv_vConvH
+         + dif_vConvH + kpp_vConvH + forcH}
+
+    Parameters used:
+        | c_p
+        | rho0
+
+    Parameters
+    ----------
+    od: OceanDataset
+        oceandataset used to compute
+
+    Returns
+    -------
+    ds: xarray.Dataset
+        | tendH: Heat total tendency
+        | adv_hConvH: Heat horizontal advective convergence
+        | adv_vConvH: Heat vertical advective convergence
+        | dif_vConvH: Heat vertical diffusive convergence
+        | kpp_vConvH: Heat vertical kpp convergence
+        | forcH: Heat surface forcing
+
+    Notes
+    -----
+    This function is currently suited for the setup by [AHPM17]_:
+    e.g., z* vertical coordinates, zero explicit diffusive fluxes, KPP.
+
+    References
+    ----------
+    .. [Pie17] `<https://dspace.mit.edu/bitstream/handle/1721.1/111094/\
+    memo_piecuch_2017_evaluating_budgets_in_eccov4r3.pdf?sequence=1>`_
+    .. [AHPM17] Almansi, M., T.W. Haine, R.S. Pickart, M.G. Magaldi,\
+    R. Gelderloos, and D. Mastropole, 2017:\
+    High-Frequency Variability in the Circulation and Hydrography\
+    of the Denmark Strait Overflow from a High-Resolution Numerical Model.\
+    J. Phys. Oceanogr., 47, 2999–3013,\
+    https://doi.org/10.1175/JPO-D-17-0129.1
+
+    See Also
+    --------
+    salt_budget
+    gradient
+    """
+
+    # Check parameters
+    _check_instance({"od": od}, "oceanspy.OceanDataset")
+
+    # Add missing variables
+    varList = [
+        "Temp",
+        "Eta",
+        "Depth",
+        "ADVx_TH",
+        "ADVy_TH",
+        "ADVr_TH",
+        "DFrI_TH",
+        "KPPg_TH",
+        "TFLUX",
+        "oceQsw_AVG",
+        "time",
+        "HFacC",
+        "HFacW",
+        "HFacS",
+        "drF",
+        "rA",
+        "Zp1",
+    ]
+    od = _add_missing_variables(od, varList)
+
+    # Parameters
+    paramsList = ["rho0", "c_p"]
+    params2use = {par: od.parameters[par] for par in od.parameters if par in paramsList}
+
+    # Message
+    print(
+        "Computing heat budget terms using"
+        " the following parameters: {}.".format(params2use)
+    )
+
+    # Extract variables
+    Temp = od._ds["Temp"]
+    Eta = od._ds["Eta"]
+    Depth = od._ds["Depth"]
+    ADVx_TH = od._ds["ADVx_TH"]
+    ADVy_TH = od._ds["ADVy_TH"]
+    ADVr_TH = od._ds["ADVr_TH"]
+    DFrI_TH = od._ds["DFrI_TH"]
+    KPPg_TH = od._ds["KPPg_TH"]
+    TFLUX = od._ds["TFLUX"]
+    oceQsw_AVG = od._ds["oceQsw_AVG"]
+    HFacC = od._ds["HFacC"]
+    HFacW = od._ds["HFacW"]
+    HFacS = od._ds["HFacS"]
+    drF = od._ds["drF"]
+    rA = od._ds["rA"]
+    Zp1 = od._ds["Zp1"]
+
+    # Extract parameters
+    rho0 = od.parameters["rho0"]
+    c_p = od.parameters["c_p"]
+
+    # Extract grid
+    grid = od._grid
+
+    # Compute useful variables
+    dzMat = drF * HFacC
+    CellVol = rA * dzMat
 
     # Initialize dataset
     ds = _xr.Dataset({})
