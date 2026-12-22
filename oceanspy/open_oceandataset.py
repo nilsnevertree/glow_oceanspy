@@ -198,6 +198,7 @@ def from_catalog(name, catalog_url=None):
         rename = mtdt.pop("rename", None)
         ds = ds.rename(rename)
 
+
         # swaps dimension k (index space) to Z (depth) - LLC data
         swap_dims = mtdt.pop("swap_dims", None)
         if swap_dims is not None:
@@ -229,11 +230,39 @@ def from_catalog(name, catalog_url=None):
             for var in ds.data_vars:
                 ds[var].attrs["original_output"] = or_out
 
+        # if dataset is an average, user can decide to shift shift time values by 0.5*dt to the left
+        # we make sure to validate, that all variables are shifted using shift_averages. 
+        # make sure to shift average fields if necessary
+        shift_average_time_needed = mtdt.pop("shift_average_time_needed", None)
+        if or_out is "average" and shift_time_needed == True:
+
+            shift_averages = mtdt.get("shift_averages", None)
+            # if no shift averages is provided, throw error
+            if shift_averages is None:
+                raise KeyError("Shifting times is not allowed, if no shift average is given ")
+            else : 
+                # validate, that all variables are in averageList
+                set_exists = set(ds.data_vars)
+                set_averages = set(shift_averages.get("averageList"))
+                if len(set_exists.difference(set_averages)) > 0:
+                    raise KeyError(f"All variables need to be shifted!\nExists: {set_exists}\nShall: {set_averages}")
+                
+                # if time is shorter than 2, raise error
+                elif ds["time"].size < 2:
+                    raise ValueError("Time needs to be at least 2 long.")
+                # otherwise, shift the time values
+                else :
+                    # comput the timedelts
+                    time_delta = (ds["time"].isel(time = 1) - ds["time"].isel(time = 0)) / 2
+                    # shift the time
+                    ds["time"] = ds["time"] - time_delta
+
         # Select
         isel = mtdt.pop("isel", None)
         if isel is not None:
             isel = {key: eval(value) for key, value in isel.items()}
             ds = ds.isel(isel)
+
 
         # Append
         datasets.append(ds)

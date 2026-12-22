@@ -2470,7 +2470,510 @@ def survey_aligned_velocities(od):
     return _ospy.OceanDataset(ds).dataset
 
 
+def volume_budget(od) -> _xr.Dataset:
+    """
+    Compute terms to close the volume budget as explained by [Pie17]_.
+
+    The volume budget for an incompressible fluid in z* coordinates with a non-linear free surface is:
+
+    .. math::
+        \\text{tendV} = \\text{hConvV} + \\text{vConvV} + \\text{forcV}
+
+    where the total volume tendency ``tendV`` is balanced by the horizontal
+    convergence ``hConvV``, the vertical convergence ``vConvV``, and the
+    surface freshwater forcing ``forcV``.
+
+    Parameters used:
+        | rho0 : reference density (kg m^{-3})
+        | c_p  : specific heat capacity (J kg^{-1} K^{-1}) — listed for
+          consistency with heat/salt budgets; not directly used here.
+
+    Parameters
+    ----------
+    od : OceanDataset
+        OceanSpy dataset containing the required MITgcm output variables
+        (see Notes). Must include at minimum: ``Eta``, ``Depth``,
+        ``UVELMASS``, ``VVELMASS``, ``WVELMASS``, ``oceFWflx``, ``HFacC``,
+        ``HFacW``, ``HFacS``, ``drF``, ``dxG``, ``dyG``, ``rA``, ``Zp1``,
+        ``Z``, and ``time``.
+
+    Returns
+    -------
+    ds : xr.Dataset
+        Dataset containing the following volume ds_volume_budget terms:
+
+        tendVolume : xr.DataArray
+            Total time tendency of cell volume
+            (m^3 s^{-1}). Computed as the time derivative of the
+            h*-rescaled cell volume ``rA * drF * hFacC * (1 + Eta/Depth)``.
+        hConvVolume : xr.DataArray
+            Horizontal convergence of mass-weighted volume flux
+            (m^3 s^{-1}). Computed from the divergence of
+            ``UVELMASS * dyG * drF`` and ``VVELMASS * dxG * drF``.
+        vConvVolume : xr.DataArray
+            Vertical convergence of volume flux (m^3 s^{-1}).
+            Computed as the negative vertical divergence of
+            ``WVELMASS * rA``.
+        residualVolume : xr.DataArray
+            ds_volume_budget residual: ``tendVolume + hConvVolume + vConvVolume``.
+            Should be zero (up to numerical precision) when the ds_volume_budget
+            is closed.
+
+    Notes
+    -----
+    This function is currently suited for the setup by [AHPM17]_:
+    z* vertical coordinates and a non-linear free surface.
+
+    Conventions:
+        - ``WVELMASS`` is *not* weighted by the free-surface factor
+          ``hStar``, so ``WVELMASS == WVEL``.
+        - The top wet level has zero upward flux through its top face
+          (the surface freshwater flux is accounted for separately).
+        - The bottom wet level has zero flux through the seafloor
+          (impermeable bottom).
+        - Dry/land cells are masked with NaN in the output.
+
+    References
+    ----------
+    .. [Pie17] Piecuch, C. G., 2017: Evaluating budgets in ECCOv4r3.
+        MIT Memo, `<https://dspace.mit.edu/bitstream/handle/1721.1/111094/\
+memo_piecuch_2017_evaluating_budgets_in_eccov4r3.pdf?sequence=1>`_
+    .. [AHPM17] Almansi, M., T. W. N. Haine, R. S. Pickart, M. G. Magaldi,
+        R. Gelderloos, and D. Mastropole, 2017: High-Frequency Variability
+        in the Circulation and Hydrography of the Denmark Strait Overflow
+        from a High-Resolution Numerical Model. J. Phys. Oceanogr., 47,
+
+    See Also
+    --------
+    heat_budget : Close the heat ds_volume_budget.
+    salt_budget : Close the salt ds_volume_budget.
+    gradient : Compute time/space derivatives used here.
+    """
+
+    # --- Validate input -------------------------------------------------------
+    _check_instance({"od": od}, "oceanspy.OceanDataset")
+
+    # --- Ensure all required variables are present ----------------------------
+    varList = [
+        "Eta", "Depth", "oceFWflx", "time",
+        "HFacC", "HFacW", "HFacS",
+        "drF", "dxG", "dyG", "Zp1", "Z",
+    ]
+    od = _add_missing_variables(od, varList)
+
+    # --- Parameters -----------------------------------------------------------
+    paramsList = ["rho0", "c_p"]
+    params2use = {par: od.parameters[par] for par in od.parameters if par in paramsList}
+    print(
+        "Computing volume ds_volume_budget terms using"
+        " the following parameters: {}.".format(params2use)
+    )
+
+    # --- Extract variables ----------------------------------------------------
+    Eta       = od._ds["Eta"]        # (Y, X)             free-surface height [m]
+    Depth     = od._ds["Depth"]        # (Y, X)             bathymetry [m]
+    UVELMASS  = od._ds["UVELMASS"]    # (time, Z, Y, Xp1)  zonal mass-weighted velocity [m s^{-1}]
+    VVELMASS  = od._ds["VVELMASS"]    # (time, Z, Yp1, X)  meridional mass-weighted velocity [m s^{-1}]
+    WVELMASS  = od._ds["WVELMASS"]    # (time, Zl, Y, X)   vertical mass-weighted velocity [m s^{-1}]
+    oceFWflx  = od._ds["oceFWflx"]    # (time, Y, X)       surface freshwater flux [kg m^{-2} s^{-1}]
+
+    dyG       = od._ds["dyG"]          # (Y, G)             meridional grid spacing at V-points [m]
+    dxG       = od._ds["dxG"]          # (G, X)             zonal grid spacing at U-points [m]
+    hFac0C    = od._ds["HFacC"]        # (Z, Y, X)          fraction of cell that is wet at tracer point
+    hFac0W    = od._ds["HFacW"]        # (Z, Y, Xp1)        wet fraction at U-point
+    hFac0S    = od._ds["HFacS"]        # (Z, Yp1, X)        wet fraction at V-point
+    drF       = od._ds["drF"]          # (Z)               vertical grid spacing [m]
+    rA        = od._ds["rA"]            # (Y, X)             horizontal cell area [m^2]
+    Z         = od._ds["Z"]            # (Z)               vertical coordinate [m]
+    X         = od._ds["X"]            # (X)               zonal coordinate
+    Y         = od._ds["Y"]            # (Y)               meridional coordinate
+
+    # --- Extract physical parameters ------------------------------------------
+    rho0 = od.parameters["rho0"]      # reference density [kg m^{-3}]
+    c_p  = od.parameters["c_p"]       # specific heat capacity [J kg^{-1} K^{-1}]
+
+    # --- Extract grid ---------------------------------------------------------
+    grid = od._grid
+
+    # =========================================================================
+    #  Useful masks and indices
+    # =========================================================================
+    wet_cell = hFac0C > 0                              # (Z, Y, X) boolean wet mask
+    kSurf = wet_cell.argmax("Z")                      # (Y, X)    index of surface layer
+    kBot  = kSurf + wet_cell.sum("Z") - 1             # (Y, X)    index of bottom layer
+
+    kz = _xr.DataArray(
+        _np.arange(Z.sizes["Z"]), dims="Z", coords={"Z": Z}
+    )
+    is_top = (kz == kSurf).transpose("Z", "Y", "X")     # (Z, Y, X) True at surface layer
+    is_bot = (kz == kBot).transpose("Z", "Y", "X")       # (Z, Y, X) True at bottom layer
+
+    # --- Output dataset -------------------------------------------------------
+    ds = _xr.Dataset({})
+
+    # =========================================================================
+    #  Total volume tendency
+    #
+    #  Cell volume in r* coordinates:
+    #      V_k = rA * drF * hFacC * hStar,   hStar = 1 + Eta/Depth
+    # =========================================================================
+    # compute hStarFacC again.
+    # TODO: USE diagnostics output of hFactor.
+    #       But, those are also 3D fields!. Lots of datastorage.
+    # NOTE: if we would use the time derivative directly, we would use
+    #       hStarFacC = Eta / Depth
+    hStarFacC = 1 + Eta / Depth
+    dV = (rA * drF * hFac0C * hStarFacC).rename("Volume")
+    dV.attrs.update(
+        long_name="Cell volume",
+        description=(
+            "Cell volume around tracer point\n"
+            "With rescaled volume by hStarFacC\n"
+            "in r* coordinates"
+        ),
+        units="m^3",
+    )
+    od = od.merge_into_oceandataset(dV)
+    ds["tendVolume"] = gradient(od, "Volume", "time")["dVolume_dtime"]
+
+    ds["tendVolume"].attrs.update(
+        long_name="Total volume tendency",
+        description=(
+            "Time derivative of cell volume in r* coordinates\n"
+            "V_k = rA * drF * hFacC * (1 + Eta/Depth)"
+        ),
+        units="m^{3} s^{-1}",
+    )
+    # =========================================================================
+    #  Horizontal convergence of volume flux
+    #
+    #  U-volume flux:  UVELMASS * dyG * drF   at (time, Z, Y, Xp1)
+    #  V-volume flux:  VVELMASS * dxG * drF   at (time, Z, Yp1, X)
+    # =========================================================================
+    Uflux = (UVELMASS * dyG * drF).rename("UVolumeFlux")
+    Uflux.attrs.update(
+        description=(
+            "Zonal mass-weighted volume flux computed from "
+            "UVELMASS * dyG * drF (m^3/s)\n"
+            "Mass-weighted means hStarFac is included"
+        ),
+        units="m^{3} s^{-1}",
+        original_output="average",
+        long_name="Zonal Volume Flux",
+        mate="VVolumeFlux",
+    )
+
+    Vflux = (VVELMASS * dxG * drF).rename("VVolumeFlux")
+    Vflux.attrs.update(
+        description=(
+            "Meridional mass-weighted volume flux computed from "
+            "VVELMASS * dxG * drF (m^3/s)\n"
+            "Mass-weighted means hStarFac is included"
+        ),
+        units="m^{3} s^{-1}",
+        original_output="average",
+        long_name="Meridional Volume Flux",
+        mate="UVolumeFlux",
+    )
+
+    # Zero flux in dry cells before differencing so NaNs do not propagate
+    # into the first wet cells (see notebook discussion).
+    # NOTE: we have to make sure to set the flux for the land cells to 0.
+    # AFTER computation, .where(hFac0C != 0) to erase all dry cells.
+    # Thus, the .where(...,0) is necessary to make sure that the boundaries have 0 flux and not nan.
+    # IF nan, the nans are spread into the domain, giving nan for the convergence for the first wet cells.
+    # with .where(hFac0W != 0, np.nan)
+    #     [[     nan      nan      nan      nan      nan      nan]
+    #     [     nan      nan      nan      nan      nan      nan]
+    #     [     nan      nan 0.003671 0.003238 0.002806 0.002374]
+    #     [     nan      nan 0.003669 0.003237 0.002805 0.002373]]
+    # with .where(hFac0W != 0, 0)
+    #     [[      nan       nan       nan       nan       nan       nan]
+    #     [      nan 59.381446  0.003672  0.003239  0.002807  0.002374]
+    #     [      nan 59.381445  0.003671  0.003238  0.002806  0.002374]
+    #     [      nan 59.381443  0.003669  0.003237  0.002805  0.002373]]
+    
+    dUflux_dX = grid.diff(
+        Uflux.where(hFac0W != 0, 0), "X", boundary="fill", fill_value=0
+    )
+    dVflux_dY = grid.diff(
+        Vflux.where(hFac0S != 0, 0), "Y", boundary="fill", fill_value=0
+    )
+
+    hConvVolume = (dUflux_dX + dVflux_dY).rename("hConvVolume")
+    hConvVolume.attrs.update(
+        long_name="Horizontal Convergence of Volume Flux",
+        units="m^{3} s^{-1}",
+        description=(
+            "Horizontal convergence of mass-weighted volume flux\n"
+            "Mass-weighted means hStarFac is included"
+        ),
+    )
+    hConvVolume = hConvVolume.where(hFac0C != 0)  # mask dry cells
+    hConvVolume.compute()
+    ds["hConvVolume"] = hConvVolume
+
+
+    # ASSERT correctness
+    # # Make sure this is in line with pure xarray calc
+
+    # fu = UVELMASS * dyG * drF        # (time,Z,Y,Xp1)
+    # du = (fu.diff("Xp1").drop_vars("Xp1", errors="ignore")
+    #             .rename(Xp1="X").assign_coords(X=X))
+    # fv = VVELMASS * dxG * drF        # (time,Z,Yp1,X)
+    # dv = (fv.diff("Yp1").drop_vars("Yp1", errors="ignore")
+    #             .rename(Yp1="Y").assign_coords(Y=Y))
+    # div = (du + dv).rename("div")
+    # div = div.where(hFac0C != 0)
+    # xr.testing.assert_equal(
+    #     hConvVolume.compute().reset_coords(drop=True),
+    #     div.compute().reset_coords(drop=True))
+    # ASSERT correctness
+
+    # =========================================================================
+    #  Vertical convergence of volume flux
+    #
+    #  WVELMASS is NOT weighted by hStarFac, so WVELMASS == WVEL.
+    #  WVELMASS[Zl=k]   = flux through top    of level k
+    #  WVELMASS[Zl=k+1] = flux through bottom of level k
+    #  Top wet level  -> F_top = 0  (surface flux handled separately)
+    #  Bottom wet level -> F_bot = 0 (impermeable seafloor)
+    # =========================================================================
+    vConvVolume = grid.diff(
+        WVELMASS * rA, axis="Z", boundary="fill", fill_value=0
+    )
+    vConvVolume = -vConvVolume.where(hFac0C != 0, _np.nan)
+    ds["vConvVolume"] = vConvVolume
+
+    ds["vConvVolume"].attrs.update(
+        long_name="Vertical convergence of volume flux",
+        description=(
+            "Negative vertical divergence of WVELMASS * rA\n"
+            "WVELMASS is not weighted by hStarFac (WVELMASS == WVEL)\n"
+            "Top wet level: F_top = 0; bottom wet level: F_bot = 0"
+        ),
+        units="m^{3} s^{-1}",
+    )
+
+    # ASSERT correctness
+
+
+    # # Make sure this is in line with pure xarray calc
+    # wt = (WVELMASS.rename(Zl="Z").assign_coords(Z=Z) * rA)
+    # F_top = wt.rename("F_top")
+
+    # wb = (WVELMASS.isel(Zl=slice(1, None))
+    #             .drop_vars("Zl", errors="ignore")
+    #             .rename(Zl="Z")
+    #             .assign_coords(Z=Z.isel(Z=slice(0, -1))) * rA)
+    # # 1) pad the deepest level (no stored interface -> seafloor flux = 0)
+    # # 2) zero the flux at the bottom wet level of partial columns
+    # F_bot = (wb.reindex(Z=Z, fill_value=0.0)
+    #             .rename("F_bot"))
+
+    # wdiv_org = F_top - F_bot
+    # wdiv_org = wdiv_org.where(hFac0C != 0)
+    # xr.testing.assert_equal(wdiv_org.compute(), vertical_divergence.compute())
+    # ASSERT correctness
+
+    # =========================================================================
+    #  Surface freshwater volume source (kg m^{-2} s^{-1} -> m^3 s^{-1})
+    #
+    #  Applied only at the top wet level (is_top mask).
+    #  TODO: use the model's own rho_fresh parameter instead of rho0.
+    # =========================================================================
+    fw = (oceFWflx * rA / rho0 * is_top).rename("fw")
+
+    # =========================================================================
+    #  ds_volume_budget residual (should be ~0 when the ds_volume_budget is closed)
+    # =========================================================================
+    ds["residualVolume"] = (
+        ds["tendVolume"] + ds["hConvVolume"] + ds["vConvVolume"]
+    )
+    ds["residualVolume"].attrs.update(
+        long_name="Volume budget residual",
+        description=(
+            "Residual of the volume budget: "
+            "tendVolume + hConvVolume + vConvVolume\n"
+            "Should be zero (up to numerical precision) when the budget is closed"
+        ),
+        units="m^{3} s^{-1}",
+    )
+
+    ds = ds.transpose("time_midp", "X", "Y", "Z")
+
+    return _ospy.OceanDataset(ds).dataset
+
+
 def heat_budget(od):
+    """
+    Compute terms to close heat budget as explained by [Pie17]_.
+
+    .. math::
+        \\text{tendH = adv_hConvH + adv_vConvH
+         + dif_vConvH + kpp_vConvH + forcH}
+
+    Parameters used:
+        | c_p
+        | rho0
+
+    Parameters
+    ----------
+    od: OceanDataset
+        oceandataset used to compute
+
+    Returns
+    -------
+    ds: xarray.Dataset
+        | tendH: Heat total tendency
+        | adv_hConvH: Heat horizontal advective convergence
+        | adv_vConvH: Heat vertical advective convergence
+        | dif_vConvH: Heat vertical diffusive convergence
+        | kpp_vConvH: Heat vertical kpp convergence
+        | forcH: Heat surface forcing
+
+    Notes
+    -----
+    This function is currently suited for the setup by [AHPM17]_:
+    e.g., z* vertical coordinates, zero explicit diffusive fluxes, KPP.
+
+    References
+    ----------
+    .. [Pie17] `<https://dspace.mit.edu/bitstream/handle/1721.1/111094/\
+    memo_piecuch_2017_evaluating_budgets_in_eccov4r3.pdf?sequence=1>`_
+    .. [AHPM17] Almansi, M., T.W. Haine, R.S. Pickart, M.G. Magaldi,\
+    R. Gelderloos, and D. Mastropole, 2017:\
+    High-Frequency Variability in the Circulation and Hydrography\
+    of the Denmark Strait Overflow from a High-Resolution Numerical Model.\
+    J. Phys. Oceanogr., 47, 2999–3013,\
+    https://doi.org/10.1175/JPO-D-17-0129.1
+
+    See Also
+    --------
+    salt_budget
+    gradient
+    """
+
+    # Check parameters
+    _check_instance({"od": od}, "oceanspy.OceanDataset")
+
+    # Add missing variables
+    varList = [
+        "Temp",
+        "Eta",
+        "Depth",
+        "ADVx_TH",
+        "ADVy_TH",
+        "ADVr_TH",
+        "DFrI_TH",
+        "KPPg_TH",
+        "TFLUX",
+        "oceQsw_AVG",
+        "time",
+        "HFacC",
+        "HFacW",
+        "HFacS",
+        "drF",
+        "rA",
+        "Zp1",
+    ]
+    od = _add_missing_variables(od, varList)
+
+    # Parameters
+    paramsList = ["rho0", "c_p"]
+    params2use = {par: od.parameters[par] for par in od.parameters if par in paramsList}
+
+    # Message
+    print(
+        "Computing heat budget terms using"
+        " the following parameters: {}.".format(params2use)
+    )
+
+    # Extract variables
+    Temp = od._ds["Temp"]
+    Eta = od._ds["Eta"]
+    Depth = od._ds["Depth"]
+    ADVx_TH = od._ds["ADVx_TH"]
+    ADVy_TH = od._ds["ADVy_TH"]
+    ADVr_TH = od._ds["ADVr_TH"]
+    DFrI_TH = od._ds["DFrI_TH"]
+    KPPg_TH = od._ds["KPPg_TH"]
+    TFLUX = od._ds["TFLUX"]
+    oceQsw_AVG = od._ds["oceQsw_AVG"]
+    HFacC = od._ds["HFacC"]
+    HFacW = od._ds["HFacW"]
+    HFacS = od._ds["HFacS"]
+    drF = od._ds["drF"]
+    rA = od._ds["rA"]
+    Zp1 = od._ds["Zp1"]
+
+    # Extract parameters
+    rho0 = od.parameters["rho0"]
+    c_p = od.parameters["c_p"]
+
+    # Extract grid
+    grid = od._grid
+
+    # Compute useful variables
+    dzMat = drF * HFacC
+    CellVol = rA * dzMat
+    surface = od._ds["Z"] == od._ds["Z"].max()            # (Z,) bool, True at the surface level
+
+    # Initialize dataset
+    ds = _xr.Dataset({})
+    units = "degC/s"
+
+    # Total tendency
+    z_star_scale = 1 + Eta / Depth
+    tomerge = (Temp * z_star_scale).where(HFacC != 0, 0).rename("Tscaled")
+    od = od.merge_into_oceandataset(tomerge)
+    ds["tendH"] = gradient(od, "Tscaled", "time")["dTscaled_dtime"]
+    ds["tendH"].attrs["units"] = units
+    ds["tendH"].attrs["long_name"] = "Heat total tendency"
+    ds["tendH"].attrs["OceanSpy_parameters"] = str(params2use)
+
+    # Horizontal convergence
+    ds["adv_hConvH"] = -(
+        grid.diff(ADVx_TH.where(HFacW != 0, 0), "X", boundary="fill", fill_value=_np.nan)
+        + grid.diff(ADVy_TH.where(HFacS != 0, 0), "Y", boundary="fill", fill_value=_np.nan)
+    )
+    ds["adv_hConvH"] = ds["adv_hConvH"] / CellVol
+    ds["adv_hConvH"].attrs["units"] = units
+    long_name = "Heat horizontal advective convergence"
+    ds["adv_hConvH"].attrs["long_name"] = long_name
+    ds["adv_hConvH"].attrs["OceanSpy_parameters"] = str(params2use)
+
+    # Vertical convergence
+    for i, (var_in, name_out, long_name) in enumerate(
+        zip(
+            [ADVr_TH, DFrI_TH, KPPg_TH],
+            ["adv_vConvH", "dif_vConvH", "kpp_vConvH"],
+            ["advective", "diffusive", "kpp"],
+        )
+    ):
+        ds[name_out] = grid.diff(var_in, "Z", boundary="fill", fill_value=0)
+        ds[name_out] = ds[name_out].where(HFacC != 0, 0) / CellVol
+        ds[name_out].attrs["units"] = units
+        ds[name_out].attrs["long_name"] = "Heat vertical {} convergence" "".format(
+            long_name
+        )
+        ds[name_out].attrs["OceanSpy_parameters"] = str(params2use)
+
+    # Surface flux
+    # TODO: Add shortwave flux
+
+    ds["forcH"] = (
+        TFLUX * surface                          # lazy broadcast -> (Z, Y, X)
+        / (rho0 * c_p * dzMat)
+    )
+    ds["forcH"].attrs["units"] = units
+    ds["forcH"].attrs["long_name"] = "Heat surface forcing"
+    ds["forcH"].attrs["OceanSpy_parameters"] = str(params2use)
+
+    return _ospy.OceanDataset(ds).dataset
+
+
+def heat_budget_piecuch(od):
     """
     Compute terms to close heat budget as explained by [Pie17]_.
 
